@@ -23,6 +23,8 @@ CHANGES IN THIS VERSION
     6. Reports show predicted class counts, plus "always Easy/Medium/Hard"
        reference rows, so you can see when a model is just guessing.
     7. prepare() prints a data-quality summary per ticker.
+    8. Persistence baseline, validation-only hyperparameter selection,
+       paired ablation CIs and per-class recall.
 """
 
 from __future__ import annotations
@@ -875,7 +877,7 @@ def label_with_train_thresholds(train, val, test):
 # 10. MACHINE LEARNING MODELS
 # ============================================================
 
-def build_pipeline(feature_cols, kind, seed=42):
+def build_pipeline(feature_cols, kind, seed=42, *, C=1.0, alpha=0.01):
 
     numeric = [
         f for f in feature_cols
@@ -917,7 +919,7 @@ def build_pipeline(feature_cols, kind, seed=42):
     if kind == "logistic":
 
         model = LogisticRegression(
-            C=1.0,
+            C=C,
             max_iter=1500,
             class_weight="balanced",
             random_state=seed,
@@ -930,7 +932,7 @@ def build_pipeline(feature_cols, kind, seed=42):
         model = MLPClassifier(
             hidden_layer_sizes=(16, 8),
             activation="relu",
-            alpha=0.01,
+            alpha=alpha,
             early_stopping=True,
             validation_fraction=0.15,
             n_iter_no_change=15,
@@ -1211,6 +1213,8 @@ def train(args):
 
     results = []
     bootstrap_evaluations = {}
+    ablation_comparisons = []
+    selected_hyperparameters = []
     preds = {}
 
     print("\n--- Reference rows (what dumb guessing scores) ---")
@@ -1230,47 +1234,92 @@ def train(args):
     base_pred = baseline(tr, te)
     results.append(report("baseline_test", te.y, base_pred))
     bootstrap_evaluations["baseline_test"] = (te, base_pred)
+    # Persistence baseline: use the last observed week for the SAME ticker/slot.
+    # Prior-week labels can come from training or validation, but never the
+    # current or future week. This is a one-step-ahead, observed-history baseline.
+    history = pd.concat([tr, va, te], ignore_index=True).sort_values(
+        ["ticker", "slot", "week"]
+    )
+    history["previous_y"] = history.groupby(["ticker", "slot"])["y"].shift(1)
+    history["previous_week"] = history.groupby(["ticker", "slot"])["week"].shift(1)
+    history.loc[history["week"] - history["previous_week"] != pd.Timedelta(days=7), "previous_y"] = np.nan
+    previous = history.set_index(["ticker", "slot", "week"])["previous_y"]
+    persistence = np.array([
+        previous.get((row.ticker, row.slot, row.week), np.nan)
+        for row in te.itertuples(index=False)
+    ], dtype=float)
+    missing = np.isnan(persistence)
+    persistence[missing] = base_pred[missing]
+    persistence = persistence.astype(int)
+    print("\n--- Previous-week persistence baseline ---")
+    print("Persistence fallback rows:", int(missing.sum()))
+    results.append(report("persistence_test", te.y, persistence))
+    bootstrap_evaluations["persistence_test"] = (te, persistence)
 
     models = {}
 
     print("\n--- Logistic regression and neural network ---")
 
     for kind in ["logistic", "neural_net"]:
-
-        pipe = build_pipeline(
-            cols, kind
-        )
-
-        pipe.fit(
-            tr[cols], tr.y
-        )
-
-        results += evaluate_both(
-            kind + "_validation",
-            pipe, va[cols], va.y,
-        )
-
-        results += evaluate_both(
-            kind + "_test",
-            pipe, te[cols], te.y,
-        )
-
-        preds[kind + "_standard"] = pipe.predict(te[cols])
-        preds[kind + "_reward"] = predict_max_reward(pipe, te[cols])
+        grid = [{"C": c} for c in (0.01, 0.1, 1.0, 10.0)] if kind == "logistic" else [
+            {"alpha": a} for a in (0.001, 0.01, 0.1)
+        ]
+        trials = []
+        for params in grid:
+            candidate = build_pipeline(cols, kind, **params)
+            candidate.fit(tr[cols], tr.y)
+            val_standard = candidate.predict(va[cols])
+            val_reward = predict_max_reward(candidate, va[cols])
+            trials.append({
+                "params": params, "model": candidate,
+                "val_f1": f1_score(va.y, val_standard, labels=[0,1,2], average="macro", zero_division=0),
+                "val_reward": reward_score(va.y, val_reward),
+            })
+        # Select on validation only; keep distinct classification/reward objectives.
+        best_std = max(trials, key=lambda x: x["val_f1"])
+        best_rew = max(trials, key=lambda x: x["val_reward"])
+        std_model, rew_model = best_std["model"], best_rew["model"]
+        print(f"{kind} validation selection: standard={best_std['params']} "
+              f"(macro-F1={best_std['val_f1']:.3f}); reward={best_rew['params']} "
+              f"(reward={best_rew['val_reward']:+.3f})")
+        for objective, chosen in [("standard", best_std), ("reward", best_rew)]:
+            selected_hyperparameters.append({"model": kind, "objective": objective,
+                                             **chosen["params"],
+                                             "validation_macro_f1": chosen["val_f1"],
+                                             "validation_reward": chosen["val_reward"]})
+        results.append(report(kind + "_validation_standard", va.y, std_model.predict(va[cols])))
+        results.append(report(kind + "_validation_reward", va.y, predict_max_reward(rew_model, va[cols])))
+        preds[kind + "_standard"] = std_model.predict(te[cols])
+        preds[kind + "_reward"] = predict_max_reward(rew_model, te[cols])
+        results.append(report(kind + "_test_standard", te.y, preds[kind + "_standard"]))
+        results.append(report(kind + "_test_reward", te.y, preds[kind + "_reward"]))
         bootstrap_evaluations[kind + "_test_standard"] = (te, preds[kind + "_standard"])
         bootstrap_evaluations[kind + "_test_reward"] = (te, preds[kind + "_reward"])
+        if kind == "logistic":
+            logistic_std_params = best_std["params"]
+            logistic_reward_params = best_rew["params"]
+        models[kind] = std_model
+        joblib.dump(std_model, OUT / f"{kind}.joblib")
+        joblib.dump(rew_model, OUT / f"{kind}_reward_tuned.joblib")
 
-        models[kind] = pipe
-
-        joblib.dump(
-            pipe,
-            OUT / f"{kind}.joblib",
-        )
+    pd.DataFrame(selected_hyperparameters).to_csv(OUT / "selected_hyperparameters.csv", index=False)
+    print("\n--- Per-class recall on test set ---")
+    recall_rows = []
+    for name, pred in [("baseline", base_pred), ("persistence", persistence)] + list(preds.items()):
+        for label, class_name in enumerate(CLASSES):
+            mask = te.y.to_numpy() == label
+            value = float(np.mean(np.asarray(pred)[mask] == label)) if mask.any() else float("nan")
+            recall_rows.append({"model": name, "class": class_name, "recall": value,
+                                "n_actual": int(mask.sum())})
+            print(f"{name:<24} {class_name:<7} recall={value:.3f}")
+    pd.DataFrame(recall_rows).to_csv(OUT / "per_class_recall.csv", index=False)
 
     print("\n--- Paired model comparisons (95% ticker CI) ---")
     comparisons = [
         ("logistic_standard", "baseline", preds["logistic_standard"], base_pred),
+        ("logistic_standard", "persistence", preds["logistic_standard"], persistence),
         ("logistic_reward", "baseline", preds["logistic_reward"], base_pred),
+        ("logistic_reward", "persistence", preds["logistic_reward"], persistence),
         ("neural_net_standard", "logistic_standard", preds["neural_net_standard"], preds["logistic_standard"]),
         ("neural_net_reward", "logistic_reward", preds["neural_net_reward"], preds["logistic_reward"]),
     ]
@@ -1294,7 +1343,7 @@ def train(args):
         ]
 
         model = build_pipeline(
-            ab_cols, "logistic"
+            ab_cols, "logistic", **logistic_std_params
         )
 
         model.fit(
@@ -1306,20 +1355,31 @@ def train(args):
             model, te[ab_cols], te.y,
             save_plot=False,
         )
+        ablation_comparisons.append(paired_ticker_bootstrap_difference(
+            te, preds["logistic_standard"], model.predict(te[ab_cols]),
+            "logistic_standard", "ablation_without_" + group + "_standard"))
 
     print("\n--- Ablation: remove ONLY lag_effective_spread_bps ---")
     single_cols = [c for c in cols if c != "lag_effective_spread_bps"]
     if len(single_cols) == len(cols):
         print("WARNING: lag_effective_spread_bps not found; skipping single-feature ablation")
     else:
-        single_model = build_pipeline(single_cols, "logistic")
+        single_model = build_pipeline(single_cols, "logistic", **logistic_std_params)
         single_model.fit(tr[single_cols], tr.y)
         results += evaluate_both("ablation_without_lag_effective_spread_bps",
                                  single_model, te[single_cols], te.y, save_plot=False)
+        ablation_comparisons.append(paired_ticker_bootstrap_difference(
+            te, preds["logistic_standard"], single_model.predict(te[single_cols]),
+            "logistic_standard", "ablation_without_lag_effective_spread_bps_standard"))
         bootstrap_evaluations["ablation_without_lag_effective_spread_bps_standard"] = (
             te, single_model.predict(te[single_cols]))
         bootstrap_evaluations["ablation_without_lag_effective_spread_bps_reward"] = (
             te, predict_max_reward(single_model, te[single_cols]))
+
+    print("\n--- Paired feature ablation differences (95% ticker CI) ---")
+    ablation_ci = pd.concat(ablation_comparisons, ignore_index=True)
+    ablation_ci.to_csv(OUT / "ablation_comparison_ci.csv", index=False)
+    print(ablation_ci.to_string(index=False, float_format=lambda x: f"{x:+.3f}"))
 
     print("\n--- Technology -> Financial generalization ---")
 
@@ -1343,7 +1403,7 @@ def train(args):
         ]
 
         model = build_pipeline(
-            cross_cols, "logistic"
+            cross_cols, "logistic", **logistic_std_params
         )
 
         model.fit(
@@ -1366,7 +1426,7 @@ def train(args):
             fin_base = baseline(fin_train, fin_test)
             results.append(report("financial_baseline_test", fin_test.y, fin_base))
             bootstrap_evaluations["financial_baseline_test"] = (fin_test, fin_base)
-            fin_model = build_pipeline(cross_cols, "logistic")
+            fin_model = build_pipeline(cross_cols, "logistic", **logistic_std_params)
             fin_model.fit(fin_train[cross_cols], fin_train.y)
             results += evaluate_both("financial_to_financial", fin_model,
                                      fin_test[cross_cols], fin_test.y)
