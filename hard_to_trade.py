@@ -56,9 +56,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 
-# ============================================================
-# 1. PROJECT CONFIGURATION
-# ============================================================
+# Project configuration
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -91,9 +89,8 @@ REWARD = np.array([
     [-1, 0,  1],
 ], dtype=float)
 
-# ---- Data-quality settings (tune these) ----
-# IEX shows only IEX's own top of book. For many stocks that book is
-# stale or very wide, which makes the "spread" look like hundreds of bps.
+# Data quality settings
+# IEX quotes can be stale or unusually wide.
 MAX_QUOTE_SPREAD_BPS = 50.0     # drop quotes wider than this (bps of midpoint)
 MAX_EFFECTIVE_SPREAD_BPS = 200.0  # drop trades this far from midpoint (bad ticks)
 MIN_BUCKET_TRADES = 3           # min matched trades in a day-hour bucket
@@ -134,9 +131,7 @@ FEATURES = [
 ]
 
 
-# ============================================================
-# 2. TIME BUCKETS
-# ============================================================
+# Time buckets
 
 def bucket_index(ts):
     """Split 9:30 AM-4:00 PM ET into seven time slots."""
@@ -181,9 +176,7 @@ def flatten_alpaca(df):
     return session_filter(result)
 
 
-# ============================================================
-# 3. DOWNLOAD ALPACA DATA
-# ============================================================
+# Download alpaca data
 
 def fetch(args):
     """Fetch missing ticker-days concurrently, with bounded retries."""
@@ -222,7 +215,7 @@ def fetch(args):
         print("No missing bar files to fetch.")
         return
 
-    # One client per thread avoids sharing a client/session across workers.
+    # Use a separate client for each thread.
     local = threading.local()
 
     def get_client():
@@ -262,9 +255,8 @@ def fetch(args):
                     if not trades.empty:
                         trades.to_parquet(dest.with_name(dest.stem + "_trades.parquet"))
 
-                # Mark the day complete only after the other requests succeed.
-                # Atomic replacement prevents a partially written bar file being
-                # mistaken for a completed download after an interruption.
+                # Save the bar file only after the other downloads finish.
+                # Use a temporary file to avoid incomplete downloads.
                 tmp = dest.with_suffix(".parquet.tmp")
                 try:
                     bars.to_parquet(tmp)
@@ -274,7 +266,7 @@ def fetch(args):
                 return "saved", sym, day, ""
             except Exception as exc:
                 message = str(exc)
-                # Authentication/authorization errors won't improve by retrying.
+                # Do not retry authentication errors.
                 if any(token in message.lower() for token in (
                     "401 unauthorized", "403 forbidden", "subscription required",
                 )):
@@ -304,9 +296,7 @@ def fetch(args):
     print("Fetch finished. IEX data is not a full-market representation; SIP requires subscription.")
 
 
-# ============================================================
-# 4. LOAD HISTORICAL DATA
-# ============================================================
+# Load historical data
 
 def load_raw(symbol, suffix=""):
     folder = DATA / "raw" / symbol
@@ -324,9 +314,7 @@ def load_raw(symbol, suffix=""):
     )
 
 
-# ============================================================
-# 5. QUOTE CLEANING + EFFECTIVE SPREAD
-# ============================================================
+# Quote cleaning + effective spread
 
 def clean_quotes(quotes):
     """Keep sane quotes only.
@@ -417,7 +405,7 @@ def calc_effective_spread(trades, quotes):
         )
     )
 
-    # Drop obvious bad ticks (late prints, out-of-sequence trades)
+    # Remove trades with unusually large spreads
     merged = merged[
         merged.effective_spread_bps <= MAX_EFFECTIVE_SPREAD_BPS
     ].copy()
@@ -425,9 +413,7 @@ def calc_effective_spread(trades, quotes):
     return merged
 
 
-# ============================================================
-# 6. FEATURE ENGINEERING
-# ============================================================
+# Feature engineering
 
 def minute_features(bars, quotes, trades):
 
@@ -487,7 +473,7 @@ def minute_features(bars, quotes, trades):
         out.last_price / out.first_price
     )
 
-    # Spread and liquidity characteristics (clean quotes only)
+    # Calculate liquidity features from clean quotes
     q = clean_quotes(quotes) if not quotes.empty else quotes
 
     if not q.empty:
@@ -497,7 +483,7 @@ def minute_features(bars, quotes, trades):
         q["date"] = q.timestamp.dt.date
         q["slot"] = bucket_index(q.timestamp)
 
-        # Dollar spread in cents (NOT bps; the old version mislabeled it)
+        # Convert dollar spread to cents
         q["quoted_spread_cents"] = 100 * (
             q.ask_price - q.bid_price
         )
@@ -550,7 +536,7 @@ def minute_features(bars, quotes, trades):
             ea, on=keys, how="left"
         )
 
-        # Too few matched trades -> median is noise
+        # Ignore buckets with too few matched trades
         thin = out["matched_trades"].fillna(0) < MIN_BUCKET_TRADES
         out.loc[thin, "effective_spread_bps"] = np.nan
 
@@ -562,9 +548,7 @@ def minute_features(bars, quotes, trades):
     return out
 
 
-# ============================================================
-# 7. PREPARE WEEKLY DATASET
-# ============================================================
+# Prepare weekly dataset
 
 def prepare(args):
     """Build daily hourly features without loading months of quotes into RAM."""
@@ -751,9 +735,7 @@ def prepare(args):
     )
 
 
-# ============================================================
-# 8. CHRONOLOGICAL SPLIT (MINIMUM 3 WEEKS)
-# ============================================================
+# Chronological split (minimum 3 weeks)
 
 def split_weeks(df):
     """Chronological train/validation/test split."""
@@ -811,9 +793,7 @@ def split_weeks(df):
     return train_df, val_df, test_df
 
 
-# ============================================================
-# 9. GROUND TRUTH LABELS
-# ============================================================
+# Ground truth labels
 
 def label_with_train_thresholds(train, val, test):
     """Per-ticker Easy/Medium/Hard cutoffs from TRAINING data only."""
@@ -873,9 +853,7 @@ def label_with_train_thresholds(train, val, test):
     )
 
 
-# ============================================================
-# 10. MACHINE LEARNING MODELS
-# ============================================================
+# Machine learning models
 
 def build_pipeline(feature_cols, kind, seed=42, *, C=1.0, alpha=0.01):
 
@@ -970,9 +948,7 @@ def predict_max_reward(model, X):
     return np.argmax(expected, axis=1)
 
 
-# ============================================================
-# 11. EVALUATION
-# ============================================================
+# Evaluation
 
 def reward_score(y_true, y_pred):
 
@@ -1126,9 +1102,7 @@ def paired_ticker_bootstrap_difference(frame, preds_a, preds_b,
                        "n_tickers": len(unique), "n_boot": n_boot})
     return pd.DataFrame(output)
 
-# ============================================================
-# 12. BASELINE MODEL
-# ============================================================
+# Baseline model
 
 def baseline(train, other):
 
@@ -1167,9 +1141,7 @@ def baseline(train, other):
     ])
 
 
-# ============================================================
-# 13. TRAIN AND COMPARE MODELS
-# ============================================================
+# Train and compare models
 
 def train(args):
 
@@ -1179,7 +1151,7 @@ def train(args):
         DATA / "weekly_modeling.parquet"
     )
 
-    # Sensitivity analysis: exclude tickers with degenerate near-zero spread thresholds.
+    # Exclude tickers with near-zero spread thresholds.
     excluded = {"TFC", "USB"}
     df = df.loc[~df.ticker.isin(excluded)].copy()
     print("Sensitivity analysis: excluded tickers:", ", ".join(sorted(excluded)))
@@ -1234,9 +1206,8 @@ def train(args):
     base_pred = baseline(tr, te)
     results.append(report("baseline_test", te.y, base_pred))
     bootstrap_evaluations["baseline_test"] = (te, base_pred)
-    # Persistence baseline: use the last observed week for the SAME ticker/slot.
-    # Prior-week labels can come from training or validation, but never the
-    # current or future week. This is a one-step-ahead, observed-history baseline.
+    # Use the previous week for the same ticker and slot.
+    # Only use labels observed before the prediction week.
     history = pd.concat([tr, va, te], ignore_index=True).sort_values(
         ["ticker", "slot", "week"]
     )
@@ -1275,7 +1246,7 @@ def train(args):
                 "val_f1": f1_score(va.y, val_standard, labels=[0,1,2], average="macro", zero_division=0),
                 "val_reward": reward_score(va.y, val_reward),
             })
-        # Select on validation only; keep distinct classification/reward objectives.
+        # Choose parameters using validation scores only.
         best_std = max(trials, key=lambda x: x["val_f1"])
         best_rew = max(trials, key=lambda x: x["val_reward"])
         std_model, rew_model = best_std["model"], best_rew["model"]
@@ -1520,9 +1491,7 @@ def train(args):
     print("\nSaved results to", OUT)
 
 
-# ============================================================
-# 14. COMMAND LINE INTERFACE
-# ============================================================
+# Command line interface
 
 def main():
 
